@@ -3,7 +3,7 @@ import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/fireba
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch,
+  collection, doc, onSnapshot, getDoc, getDocs, setDoc, updateDoc, deleteDoc, writeBatch,
   increment, arrayUnion, arrayRemove,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
@@ -460,6 +460,7 @@ function setTab(t) {
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'v-' + t));
   if (t === 'day') loadViewDay();
+  if (t === 'data') renderBackups();
   if (t === 'menu') { renderMenuAdmin(); renderOptAdmin(); }
   if (t === 'cust') setTimeout(() => { if (matchMedia('(min-width:861px)').matches) $('#q').focus(); }, 0);
 }
@@ -558,6 +559,9 @@ document.addEventListener('click', e => {
     }
     case 'import-pick': $('#importFile').click(); break;
     case 'export': doExport(); break;
+    case 'backup-now': makeBackup('manual').then(ok => { if (ok) { toast('지금 상태를 백업했어요'); renderBackups(); } }); break;
+    case 'backup-xlsx': backupExcel(b.dataset.bid); break;
+    case 'backup-restore': restoreModal(b.dataset.bid); break;
     case 'logout': if (confirmTap(b, '정말 로그아웃')) signOut(S.auth); break;
     case 'install-help': installHelp(); break;
   }
@@ -840,7 +844,7 @@ function showLogin(errMsg) {
 function stopData() {
   S.unsubs.forEach(u => u()); S.unsubs = [];
   if (S.unsubDay) { S.unsubDay(); S.unsubDay = null; }
-  S.customers.clear(); S.custLoaded = false; S.menuLoaded = false; S.today = []; S.sel = null;
+  S.customers.clear(); S.custLoaded = false; S.custServer = false; S.backupDone = null; S.menuLoaded = false; S.today = []; S.sel = null;
 }
 function denied(err) {
   if ((err.code || '').includes('permission-denied')) {
@@ -873,7 +877,7 @@ function startData() {
     S.pendingWrites = snap.metadata.hasPendingWrites;
     if (S.sel && !S.customers.has(S.sel)) S.sel = null;
     S.custLoaded = true;
-    if (!snap.metadata.fromCache) { clearTimeout(slow); banner(''); }
+    if (!snap.metadata.fromCache) { clearTimeout(slow); banner(''); S.custServer = true; maybeDailyBackup(); }
     refreshSync();
     renderList(); renderDetail();
   }, err => { clearTimeout(slow); if (!denied(err)) { S.custLoaded = true; banner('고객 목록을 불러오지 못했어요: ' + err.message); renderAll(); } }));
@@ -908,10 +912,148 @@ setInterval(() => {
   if (k !== S.todayKey) {
     const wasToday = S.viewDay === S.todayKey;
     S.todayKey = k; if (wasToday) S.viewDay = k;
-    if (S.user) subscribeToday();
+    if (S.user) { subscribeToday(); maybeDailyBackup(); }
     if (S.tab === 'day') loadViewDay();
   }
 }, 30000);
+
+
+/* ---------- daily backup ---------- */
+// 매일 그날 처음 앱이 열릴 때 장부 전체(고객·잔액·메뉴)를 backups/날짜 에 저장. 90일 보관.
+const BACKUP_KEEP_DAYS = 90;
+const backupRef = id => doc(S.db, 'backups', id);
+const backupCache = new Map();
+function snapshotBody(kind) {
+  const customers = sortedCustomers().map(c => ({ id: c.id, name: c.name, org: c.org || '', memo: c.memo || '', balance: c.balance }));
+  return {
+    kind, at: Date.now(), day: S.todayKey, by: S.user?.email || '',
+    count: customers.length, total: customers.reduce((t, c) => t + c.balance, 0),
+    customers, menu: { items: clone(S.menu), options: clone(S.options) },
+  };
+}
+async function makeBackup(kind, id) {
+  if (!S.db || !S.custServer) { toast('아직 장부를 불러오는 중이에요. 잠시 후 다시 해 주세요.'); return false; }
+  const bid = id || (kind === 'auto' ? S.todayKey : `${S.todayKey}_${kind}_${pad(new Date().getHours())}${pad(new Date().getMinutes())}${pad(new Date().getSeconds())}`);
+  try { await setDoc(backupRef(bid), snapshotBody(kind)); return bid; }
+  catch (e) { writeErr(e); return false; }
+}
+async function maybeDailyBackup() {
+  if (!S.custServer || S.backupDone === S.todayKey || S.backupBusy) return;
+  S.backupBusy = true;
+  try {
+    const snap = await getDoc(backupRef(S.todayKey));
+    if (!snap.exists()) {
+      if (await makeBackup('auto')) pruneBackups();
+    }
+    S.backupDone = S.todayKey;
+  } catch (e) { console.warn('backup check failed', e); }
+  finally { S.backupBusy = false; }
+}
+async function pruneBackups() {
+  try {
+    const d = new Date(); d.setDate(d.getDate() - BACKUP_KEEP_DAYS);
+    const cutoff = dayKey(d);
+    const all = await getDocs(collection(S.db, 'backups'));
+    const old = [];
+    all.forEach(x => { if (x.id.slice(0, 10) < cutoff) old.push(x.id); });
+    for (let i = 0; i < old.length; i += 400) {
+      const b = writeBatch(S.db); old.slice(i, i + 400).forEach(id => b.delete(backupRef(id))); await b.commit();
+    }
+  } catch (e) { console.warn('prune failed', e); }
+}
+const kindName = k => k === 'auto' ? '매일 자동' : k === 'manual' ? '직접 백업' : k === 'pre-restore' ? '되돌리기 직전' : k;
+async function renderBackups() {
+  const el = $('#backupList'); if (!el || !S.db) return;
+  el.innerHTML = `<p class="hint">백업 목록 불러오는 중…</p>`;
+  try {
+    const all = await getDocs(collection(S.db, 'backups'));
+    const list = [];
+    all.forEach(x => { const v = x.data(); backupCache.set(x.id, v); list.push({ id: x.id, ...v }); });
+    list.sort((a, b) => b.at - a.at);
+    if (!list.length) { el.innerHTML = `<p class="hint">아직 백업이 없어요. 내일부터 매일 자동으로 쌓여요. 지금 바로 하나 만들려면 '지금 백업하기'를 누르세요.</p>`; return; }
+    el.innerHTML = `<div class="card hist" style="margin-top:12px">` + list.map(v => `
+      <div class="hrow">
+        <span class="t num" style="width:auto;white-space:nowrap">${new Date(v.at).getMonth() + 1}/${new Date(v.at).getDate()} ${hm(v.at)}</span>
+        <span class="d"><span class="tag ${v.kind === 'auto' ? 'use' : v.kind === 'manual' ? 'charge' : 'edit'}">${kindName(v.kind)}</span>고객 ${v.count}명 · 잔액 합계 ${won(v.total)}원</span>
+        <button class="del-entry" data-act="backup-xlsx" data-bid="${esc(v.id)}">엑셀</button>
+        <button class="del-entry" data-act="backup-restore" data-bid="${esc(v.id)}">되돌리기</button>
+      </div>`).join('') + `</div>`;
+  } catch (e) { el.innerHTML = `<p class="err">백업 목록을 불러오지 못했어요: ${esc(e.message || e)}</p>`; }
+}
+async function getBackup(id) {
+  if (backupCache.has(id)) return backupCache.get(id);
+  const snap = await getDoc(backupRef(id)); const v = snap.exists() ? snap.data() : null; v && backupCache.set(id, v); return v;
+}
+async function backupExcel(id) {
+  const v = await getBackup(id); if (!v) return toast('백업을 찾지 못했어요');
+  if (!window.XLSX) return toast('엑셀 도구를 불러오는 중이에요. 잠시 후 다시 눌러 주세요.');
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([['이름', '소속', '잔액', '메모']].concat(v.customers.map(c => [c.name, c.org, c.balance, c.memo])));
+  ws['!cols'] = [{ wch: 12 }, { wch: 16 }, { wch: 12 }, { wch: 24 }];
+  XLSX.utils.book_append_sheet(wb, ws, '고객 잔액');
+  const wm = XLSX.utils.aoa_to_sheet([['메뉴', '가격', '분류']].concat((v.menu?.items || []).map(m => [m.name, m.price, m.cat || ''])));
+  XLSX.utils.book_append_sheet(wb, wm, '메뉴');
+  const d = new Date(v.at);
+  XLSX.writeFile(wb, `PORTER_장부백업_${dayKey(d)}_${pad(d.getHours())}${pad(d.getMinutes())}.xlsx`);
+}
+async function restoreModal(id) {
+  const v = await getBackup(id); if (!v) return toast('백업을 찾지 못했어요');
+  const changed = [], recreate = [];
+  for (const c of v.customers) {
+    const cur = S.customers.get(c.id);
+    if (!cur) recreate.push(c);
+    else if (cur.balance !== c.balance) changed.push({ c, cur });
+  }
+  const ids = new Set(v.customers.map(c => c.id));
+  const newer = [...S.customers.values()].filter(c => !ids.has(c.id));
+  const d = new Date(v.at);
+  const when = `${d.getMonth() + 1}월 ${d.getDate()}일 ${hm(v.at)}`;
+  if (!changed.length && !recreate.length) {
+    openModal(`<div class="mh">되돌릴 것이 없어요</div><div class="mb"><p style="margin:0;line-height:1.7">${when} 백업과 지금 잔액이 모두 같아요.</p></div><div class="mf"><button class="btn primary" data-act="close-modal">확인</button></div>`);
+    return;
+  }
+  openModal(`
+    <div class="mh">${when} 상태로 되돌리기</div>
+    <div class="mb" style="line-height:1.7;font-size:14.5px">
+      <p style="margin:0 0 10px">${changed.length ? `<b>${changed.length}명</b>의 잔액이 그때 금액으로 바뀌어요.` : ''} ${recreate.length ? `그 뒤에 삭제된 고객 <b>${recreate.length}명</b>을 다시 만들어요.` : ''}</p>
+      <div class="preview" style="max-height:220px"><table><thead><tr><th>이름</th><th style="text-align:right">지금</th><th style="text-align:right">되돌린 후</th></tr></thead><tbody>
+        ${changed.map(x => `<tr><td>${esc(x.c.name)}</td><td class="r num">${won(x.cur.balance)}</td><td class="r num"><b>${won(x.c.balance)}</b></td></tr>`).join('')}
+        ${recreate.map(c => `<tr><td>${esc(c.name)} <span class="hint">(다시 만듦)</span></td><td class="r num">-</td><td class="r num"><b>${won(c.balance)}</b></td></tr>`).join('')}
+      </tbody></table></div>
+      ${newer.length ? `<p class="hint">그 뒤에 새로 추가된 고객 ${newer.length}명은 그대로 둬요.</p>` : ''}
+      <p class="hint">되돌리기 직전 상태도 자동으로 백업해 두니, 잘못 되돌려도 다시 돌아올 수 있어요.</p>
+      <div class="err" id="merr"></div>
+    </div>
+    <div class="mf"><button class="btn ghost" data-act="close-modal">취소</button><button class="btn danger-fill" id="mok">되돌리기</button></div>`,
+  m => {
+    const ok = m.querySelector('#mok');
+    ok.addEventListener('click', async () => {
+      if (!ok.dataset.sure) { ok.dataset.sure = '1'; ok.textContent = '정말 되돌리기'; return; }
+      ok.disabled = true; ok.textContent = '되돌리는 중…';
+      const pre = await makeBackup('pre-restore');
+      if (!pre) { m.querySelector('#merr').textContent = '직전 상태를 백업하지 못해서 멈췄어요. 인터넷 연결을 확인해 주세요.'; ok.disabled = false; return; }
+      const at = Date.now();
+      let batch = writeBatch(S.db), ops = 0; const commits = [];
+      const flush = () => { if (ops) { commits.push(commit(batch.commit())); batch = writeBatch(S.db); ops = 0; } };
+      for (const x of changed) {
+        const diff = x.c.balance - x.cur.balance;
+        batch.update(custRef(x.c.id), { balance: increment(diff), updatedAt: at,
+          recent: arrayUnion({ id: rid(), cid: x.c.id, name: x.cur.name, kind: 'edit', amount: diff, desc: `백업(${when})으로 되돌림`, after: x.c.balance, at }) });
+        if (++ops >= 400) flush();
+      }
+      for (const c of recreate) {
+        batch.set(custRef(c.id), { name: c.name, org: c.org, memo: c.memo, balance: c.balance, createdAt: at, updatedAt: at,
+          recent: [{ id: rid(), cid: c.id, name: c.name, kind: 'edit', amount: c.balance, desc: `백업(${when})에서 다시 만듦`, after: c.balance, at }] });
+        if (++ops >= 400) flush();
+      }
+      flush();
+      await Promise.all(commits);
+      closeModal();
+      toast(`${when} 상태로 되돌렸어요`);
+      renderBackups();
+    });
+  });
+}
 
 /* ---------- boot ---------- */
 renderChips(); renderAll(); $('#dayPick').value = S.viewDay;

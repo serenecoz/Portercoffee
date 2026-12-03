@@ -121,6 +121,12 @@
           <button class="btn" data-act="export">엑셀 내려받기 (.xlsx)</button>
         </div>
         <div class="card box">
+          <h3>자동 백업</h3>
+          <p>매일 그날 처음 앱을 열 때 장부 전체(고객·잔액·메뉴)를 자동으로 저장해요. 최근 90일치를 보관하고, 날짜별로 엑셀로 받거나 그날 상태로 되돌릴 수 있어요. 하루 동안의 사용·충전 기록은 '일별 내역'에 따로 남아요.</p>
+          <div class="toolbar" style="margin:0"><button class="btn" data-act="backup-now">지금 백업하기</button></div>
+          <div id="backupList"></div>
+        </div>
+        <div class="card box">
           <h3>이 기기</h3>
           <p id="whoami"></p>
           <div class="toolbar" style="margin:0">
